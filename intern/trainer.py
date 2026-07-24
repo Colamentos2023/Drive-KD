@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 Tensor: TypeAlias = torch.Tensor
 
 
+def _accumulation_window_size(index: int, total: int, accumulation_steps: int) -> int:
+    window_start = (index // accumulation_steps) * accumulation_steps
+    return min(accumulation_steps, total - window_start)
+
+
 class CausalLMOutputLike(Protocol):
     logits: Tensor
     loss: Tensor
@@ -143,30 +148,50 @@ class DistillationTeacher(nn.Module):
         return manager
 
     @staticmethod
-    def _mse_sum_last_mean(student_map: Tensor, teacher_map: Tensor) -> Tensor:
-        mse = (student_map - teacher_map).pow(2)
-        return mse.mean(dim=-1).mean()
-
-    @staticmethod
-    def _atv_mask_from_is_image(is_image_mask: Tensor) -> Tensor:
-        m = is_image_mask.bool()
-        return (~m).unsqueeze(-1) & m.unsqueeze(1)
-
-    @classmethod
-    def _atv_loss_masked_fill_sum_last_mean(
-        cls,
+    def _masked_mse_per_sample_mean(
         student_map: Tensor,
         teacher_map: Tensor,
-        atv_mask: Tensor,
+        valid_pairs: Tensor,
     ) -> Tensor:
+        if student_map.shape != teacher_map.shape:
+            raise ValueError(
+                f"attention shape mismatch: student={tuple(student_map.shape)} "
+                f"teacher={tuple(teacher_map.shape)}"
+            )
+        if valid_pairs.shape != student_map.shape:
+            raise ValueError(
+                f"attention mask shape mismatch: mask={tuple(valid_pairs.shape)} "
+                f"attention={tuple(student_map.shape)}"
+            )
         mse = (student_map - teacher_map).pow(2)
-
-        mask_f = atv_mask.to(dtype=mse.dtype)
-        mse_masked = mse * mask_f
-        
-        denom = mask_f.sum(dim=(-2, -1)).clamp_min(1.0)
-        numer = mse_masked.sum(dim=(-2, -1))
+        mask = valid_pairs.to(device=mse.device, dtype=mse.dtype)
+        numer = (mse * mask).sum(dim=(-2, -1))
+        denom = mask.sum(dim=(-2, -1))
+        if bool((denom <= 0).any().item()):
+            raise ValueError("attention loss has a sample with zero valid query-key pairs")
         return (numer / denom).mean()
+
+    @staticmethod
+    def _causal_valid_pairs(valid_token_mask: Tensor) -> Tensor:
+        valid = valid_token_mask.bool()
+        if valid.ndim != 2:
+            raise ValueError(f"valid_token_mask must be [B,L], got {tuple(valid.shape)}")
+        length = valid.shape[1]
+        causal = torch.ones((length, length), dtype=torch.bool, device=valid.device).tril()
+        return valid.unsqueeze(-1) & valid.unsqueeze(1) & causal.unsqueeze(0)
+
+    @staticmethod
+    def _atv_mask(
+        is_text_query_mask: Tensor,
+        is_image_mask: Tensor,
+    ) -> Tensor:
+        text = is_text_query_mask.bool()
+        image = is_image_mask.bool()
+        if text.shape != image.shape:
+            raise ValueError(
+                f"text/image position mask mismatch: {tuple(text.shape)} vs {tuple(image.shape)}"
+            )
+        return text.unsqueeze(-1) & image.unsqueeze(1)
 
     @staticmethod
     def _resolve_index(spec: int, total_layers: int) -> int:
@@ -213,6 +238,7 @@ class DistillationTeacher(nn.Module):
         teacher_attentions: Sequence[Tensor],
         *,
         base_device: torch.device,
+        valid_token_mask: Tensor,
     ) -> Tensor:
         n_student = len(student_attentions)
         n_teacher = len(teacher_attentions)
@@ -247,7 +273,8 @@ class DistillationTeacher(nn.Module):
                 continue
 
             t_target = t_sum / float(len(t_layers))
-            layer_loss = self._mse_sum_last_mean(s_map, t_target)
+            full_mask = self._causal_valid_pairs(valid_token_mask.to(s_dev))
+            layer_loss = self._masked_mse_per_sample_mean(s_map, t_target, full_mask)
             total = total + layer_loss.to(base_device)
             count += 1
 
@@ -262,6 +289,8 @@ class DistillationTeacher(nn.Module):
         student_output: CausalLMOutputLike,
         teacher_output: CausalLMOutputLike,
         is_image_mask: Tensor | None,
+        is_text_query_mask: Tensor | None,
+        valid_token_mask: Tensor | None,
     ) -> tuple[dict[str, Tensor], DistillationRecord]:
         base_device = student_output.logits.device
 
@@ -275,14 +304,7 @@ class DistillationTeacher(nn.Module):
         loss_terms: dict[str, Tensor] = {}
 
         if not isinstance(student_attentions, (list, tuple)) or not isinstance(teacher_attentions, (list, tuple)):
-            record: DistillationRecord = {
-                "first_attention_Atv_loss": 0.0,
-                "intermediate_attention_loss": 0.0,
-                "penult_attention_Atv_loss": 0.0,
-                "total_distill_loss": 0.0,
-                "total_distill_loss_static": 0.0,
-            }
-            return loss_terms, record
+            raise RuntimeError("student and teacher attentions are required for attention distillation")
 
         if role == "perception":
             if len(student_attentions) == 0 or len(teacher_attentions) == 0:
@@ -303,14 +325,15 @@ class DistillationTeacher(nn.Module):
             if t_first.device != s_dev:
                 t_first = t_first.to(s_dev)
 
-            if is_image_mask is None:
-                first_attention_Atv_loss = self._zero_like_from_map(s_first, base_device=base_device)
-            else:
-                atv_mask = self._atv_mask_from_is_image(is_image_mask.to(s_dev))
-                if bool(atv_mask.any().item()):
-                    first_attention_Atv_loss = self._atv_loss_masked_fill_sum_last_mean(s_first, t_first, atv_mask).to(base_device)
-                else:
-                    first_attention_Atv_loss = self._zero_like_from_map(s_first, base_device=base_device)
+            if is_image_mask is None or is_text_query_mask is None:
+                raise RuntimeError("image and text position masks are required for At-v distillation")
+            atv_mask = self._atv_mask(
+                is_text_query_mask.to(s_dev),
+                is_image_mask.to(s_dev),
+            )
+            first_attention_Atv_loss = self._masked_mse_per_sample_mean(
+                s_first, t_first, atv_mask
+            ).to(base_device)
 
             loss_terms["first_att_Atv"] = first_attention_Atv_loss
 
@@ -325,10 +348,13 @@ class DistillationTeacher(nn.Module):
                 }
                 return loss_terms, record
 
+            if valid_token_mask is None:
+                raise RuntimeError("valid token mask is required for full-attention distillation")
             intermediate_attention_loss = self._compute_intermediate_attention_loss_full(
                 student_attentions,
                 teacher_attentions,
                 base_device=base_device,
+                valid_token_mask=valid_token_mask,
             )
             loss_terms["intermediate"] = intermediate_attention_loss
 
@@ -351,14 +377,15 @@ class DistillationTeacher(nn.Module):
             if t_penult.device != s_dev:
                 t_penult = t_penult.to(s_dev)
 
-            if is_image_mask is None:
-                penult_attention_Atv_loss = self._zero_like_from_map(s_penult, base_device=base_device)
-            else:
-                atv_mask = self._atv_mask_from_is_image(is_image_mask.to(s_dev))
-                if bool(atv_mask.any().item()):
-                    penult_attention_Atv_loss = self._atv_loss_masked_fill_sum_last_mean(s_penult, t_penult, atv_mask).to(base_device)
-                else:
-                    penult_attention_Atv_loss = self._zero_like_from_map(s_penult, base_device=base_device)
+            if is_image_mask is None or is_text_query_mask is None:
+                raise RuntimeError("image and text position masks are required for At-v distillation")
+            atv_mask = self._atv_mask(
+                is_text_query_mask.to(s_dev),
+                is_image_mask.to(s_dev),
+            )
+            penult_attention_Atv_loss = self._masked_mse_per_sample_mean(
+                s_penult, t_penult, atv_mask
+            ).to(base_device)
 
             loss_terms["penult_att_Atv"] = penult_attention_Atv_loss
 
@@ -578,9 +605,15 @@ class _OnlineReweightGroup:
         targets: dict[str, Tensor] = {}
         for n, p_i, r_i in zip(avail, ratios, r_list):
             if self.reweight_alpha == 0.0:
-                targets[n] = torch.tensor(float(p_i), device=G_sum.device) * G_sum
+                targets[n] = (
+                    torch.tensor(float(p_i), device=G_sum.device) * G_sum
+                ).detach()
             else:
-                targets[n] = torch.tensor(float(p_i), device=G_sum.device) * G_sum * ((r_i / r_bar).pow(self.reweight_alpha))
+                targets[n] = (
+                    torch.tensor(float(p_i), device=G_sum.device)
+                    * G_sum
+                    * ((r_i / r_bar).pow(self.reweight_alpha))
+                ).detach()
 
         obj = torch.tensor(0.0, device=G_sum.device)
         for n in avail:
@@ -654,8 +687,9 @@ class DistillationTrainer:
         lr: float = 5e-5,
         weight_decay: float = 0.0,
         grad_accum_steps: int = 4,
-        use_dynamic_loss_weights: bool = True,
+        use_dynamic_loss_weights: bool = False,
         use_agp: bool | None = None,
+        soft_grad_ce_ratio_cap: float | None = None,
         dynamic_weight_lr: float = 3e-4,
         reweight_alpha: float = 0.0,
         dynamic_weight_eps: float = 1e-8,
@@ -676,6 +710,18 @@ class DistillationTrainer:
             raise ValueError("teacher_models is empty.")
 
         self.grad_accum_steps = int(grad_accum_steps)
+        if self.grad_accum_steps <= 0:
+            raise ValueError("grad_accum_steps must be positive")
+        if soft_grad_ce_ratio_cap is not None:
+            if not math.isfinite(float(soft_grad_ce_ratio_cap)):
+                raise ValueError("soft_grad_ce_ratio_cap must be finite or None")
+            if float(soft_grad_ce_ratio_cap) <= 0.0:
+                raise ValueError("soft_grad_ce_ratio_cap must be positive or None")
+        if soft_grad_ce_ratio_cap is not None and use_dynamic_loss_weights:
+            raise ValueError("soft_grad_ce_ratio_cap requires static loss weights")
+        self.soft_grad_ce_ratio_cap = (
+            None if soft_grad_ce_ratio_cap is None else float(soft_grad_ce_ratio_cap)
+        )
 
         self.use_lr_scheduler = bool(use_lr_scheduler)
         self.lr_scheduler_type = str(lr_scheduler_type)
@@ -707,6 +753,8 @@ class DistillationTrainer:
             self.use_agp = (num_teachers == 3)
         else:
             self.use_agp = bool(use_agp)
+        if self.soft_grad_ce_ratio_cap is not None and not self.use_agp:
+            raise ValueError("soft_grad_ce_ratio_cap requires use_agp=True")
 
         if isinstance(student_model, ModelManager):
             self.student_manager = student_model
@@ -966,7 +1014,10 @@ class DistillationTrainer:
             return self.resolve_content_list(content)
         raise TypeError(f"Unsupported content type: {type(content)}")
 
-    def _forward_student_with_mask(self, content: ContentType) -> tuple[CausalLMOutputLike, Tensor | None]:
+    def _forward_student_with_mask(
+        self,
+        content: ContentType,
+    ) -> tuple[CausalLMOutputLike, Tensor, Tensor, Tensor]:
         if isinstance(content, (str, torch.Tensor)):
             content_seq: list[ContentBlock] = [cast(ContentBlock, content)]
             loss_mask_seq = [True]
@@ -980,6 +1031,17 @@ class DistillationTrainer:
         input_embeds: list[Tensor] = []
         input_token_ids: list[int] = []
         is_image_mask_list: list[bool] = []
+        is_text_query_mask_list: list[bool] = []
+        valid_token_mask_list: list[bool] = []
+        special_ids = set(int(x) for x in self.student_manager.tokenizer.all_special_ids)
+        for marker in (img_start, img_end):
+            special_ids.update(
+                int(x)
+                for x in self.student_manager.tokenizer(
+                    marker,
+                    add_special_tokens=False,
+                ).input_ids
+            )
 
         ignore_id = -100
 
@@ -1001,6 +1063,10 @@ class DistillationTrainer:
                 else:
                     input_token_ids.extend([ignore_id] * len(token_ids_list))
                 is_image_mask_list.extend([False] * len(token_ids_list))
+                is_text_query_mask_list.extend(
+                    [int(token_id) not in special_ids for token_id in token_ids_list]
+                )
+                valid_token_mask_list.extend([True] * len(token_ids_list))
             else:
                 img = item.to(self.student_manager.vision_input_device(), self.student_manager.torch_dtype)
                 image_embedding = self.student_manager.embed_image(img)
@@ -1016,6 +1082,8 @@ class DistillationTrainer:
                 input_embeds.append(image_embedding)
                 input_token_ids.extend([ignore_id] * int(num_image_tokens))
                 is_image_mask_list.extend([True] * int(num_image_tokens))
+                is_text_query_mask_list.extend([False] * int(num_image_tokens))
+                valid_token_mask_list.extend([True] * int(num_image_tokens))
 
         if len(input_embeds) == 0:
             raise RuntimeError("No input embeddings produced for this sample.")
@@ -1027,17 +1095,42 @@ class DistillationTrainer:
             inputs_embeds=inputs_embeds,
             output_hidden_states=False,
             output_attentions=True,
+            use_cache=False,
             labels=labels,
             return_dict=True,
         )
 
         out = cast(CausalLMOutputLike, language_output)
 
-        if len(is_image_mask_list) != int(inputs_embeds.shape[1]):
-            return out, None
+        seq_len = int(inputs_embeds.shape[1])
+        if not (
+            len(is_image_mask_list)
+            == len(is_text_query_mask_list)
+            == len(valid_token_mask_list)
+            == seq_len
+        ):
+            raise RuntimeError(
+                "position mask length mismatch: "
+                f"image={len(is_image_mask_list)} text={len(is_text_query_mask_list)} "
+                f"valid={len(valid_token_mask_list)} sequence={seq_len}"
+            )
 
-        mask_tensor = torch.tensor(is_image_mask_list, dtype=torch.bool, device=inputs_embeds.device).unsqueeze(0)
-        return out, mask_tensor
+        image_tensor = torch.tensor(
+            is_image_mask_list,
+            dtype=torch.bool,
+            device=inputs_embeds.device,
+        ).unsqueeze(0)
+        text_tensor = torch.tensor(
+            is_text_query_mask_list,
+            dtype=torch.bool,
+            device=inputs_embeds.device,
+        ).unsqueeze(0)
+        valid_tensor = torch.tensor(
+            valid_token_mask_list,
+            dtype=torch.bool,
+            device=inputs_embeds.device,
+        ).unsqueeze(0)
+        return out, image_tensor, text_tensor, valid_tensor
 
     @staticmethod
     def _get_trainable_params(model: nn.Module) -> list[nn.Parameter]:
@@ -1077,38 +1170,15 @@ class DistillationTrainer:
     ) -> TrainStepRecord:
         try:
             if not (0 <= dataset_index < len(self.teacher_weights_by_dataset_norm)):
-                return {
-                    "dataset_index": int(dataset_index),
-                    "ground_truth_loss": 0.0,
-                    "loss": 0.0,
-                    "loss_static": 0.0,
-                    "hard_loss": 0.0,
-                    "hard_loss_static": 0.0,
-                    "soft_loss": 0.0,
-                    "soft_loss_static": 0.0,
-                    "per_teacher": [],
-                    "dyn_weights": {},
-                    "step": int(self.student_manager.train_steps),
-                    "optim_step": int(self.optimizer_step),
-                }
+                raise ValueError(
+                    f"dataset_index={dataset_index} is outside "
+                    f"[0, {len(self.teacher_weights_by_dataset_norm)})"
+                )
 
             teacher_mix = self.teacher_weights_by_dataset_norm[dataset_index]
             active_teacher_indices = [i for i, w in enumerate(teacher_mix) if float(w) > 0.0]
             if not active_teacher_indices:
-                return {
-                    "dataset_index": int(dataset_index),
-                    "ground_truth_loss": 0.0,
-                    "loss": 0.0,
-                    "loss_static": 0.0,
-                    "hard_loss": 0.0,
-                    "hard_loss_static": 0.0,
-                    "soft_loss": 0.0,
-                    "soft_loss_static": 0.0,
-                    "per_teacher": [],
-                    "dyn_weights": {},
-                    "step": int(self.student_manager.train_steps),
-                    "optim_step": int(self.optimizer_step),
-                }
+                raise ValueError(f"dataset_index={dataset_index} has no active teacher weight")
 
             group = self.reweight_group
             static_w: dict[str, float] = dict(group.static_weight_map)
@@ -1142,46 +1212,44 @@ class DistillationTrainer:
                     filtered.append(t_idx)
 
             active_teacher_indices = filtered
-            if not active_teacher_indices:
-                student_output, _ = self._forward_student_with_mask(content)
-                ce_raw = float(student_output.loss.detach().item())
-                return {
-                    "dataset_index": int(dataset_index),
-                    "ground_truth_loss": float(ce_raw),
-                    "loss": float(ce_raw),
-                    "loss_static": float(ce_raw),
-                    "hard_loss": float(ce_raw),
-                    "hard_loss_static": float(ce_raw),
-                    "soft_loss": 0.0,
-                    "soft_loss_static": 0.0,
-                    "per_teacher": [],
-                    "dyn_weights": {k: 0.0 for k in ["ce", "p:first_att_Atv", "r:intermediate", "d:penult_att_Atv"]},
-                    "step": int(self.student_manager.train_steps),
-                    "optim_step": int(self.optimizer_step),
-                }
 
-            student_output, is_image_mask = self._forward_student_with_mask(content)
+            (
+                student_output,
+                is_image_mask,
+                is_text_query_mask,
+                valid_token_mask,
+            ) = self._forward_student_with_mask(content)
             ground_truth_loss_t = student_output.loss
             base_device = ground_truth_loss_t.device
 
             teacher_loss_terms: dict[int, dict[str, Tensor]] = {}
             teacher_records_raw: dict[int, DistillationRecord] = {}
+            teacher_outputs_by_manager: dict[int, CausalLMOutputLike] = {}
 
             for t_idx in active_teacher_indices:
                 role = self.teacher_roles[t_idx] if t_idx < len(self.teacher_roles) else f"teacher{t_idx}"
-                with torch.no_grad():
-                    t_out_any = self.teacher_managers[t_idx](
-                        content,
-                        output_attentions=True,
-                        output_hidden_states=False,
+                manager_key = id(self.teacher_managers[t_idx])
+                if manager_key not in teacher_outputs_by_manager:
+                    with torch.no_grad():
+                        t_out_any = self.teacher_managers[t_idx](
+                            content,
+                            output_attentions=True,
+                            output_hidden_states=False,
+                            use_cache=False,
+                        )
+                    teacher_outputs_by_manager[manager_key] = cast(
+                        CausalLMOutputLike,
+                        t_out_any,
                     )
-                t_out = cast(CausalLMOutputLike, t_out_any)
+                t_out = teacher_outputs_by_manager[manager_key]
 
                 loss_terms, dist_record = self.teachers[t_idx].get_distillation_loss(
                     role=str(role),
                     student_output=student_output,
                     teacher_output=t_out,
                     is_image_mask=is_image_mask,
+                    is_text_query_mask=is_text_query_mask,
+                    valid_token_mask=valid_token_mask,
                 )
 
                 expected_att = teacher_att_name(role)
@@ -1307,6 +1375,24 @@ class DistillationTrainer:
                         g_weighted.append(gi * w_total.to(gi.device))
                 task_grads_weighted[k] = g_weighted
 
+            if self.soft_grad_ce_ratio_cap is not None:
+                ce_norm = math.sqrt(
+                    _OnlineReweightGroup._norm_sq_grads(task_grads_weighted["ce"])
+                )
+                soft_norm_cap = float(self.soft_grad_ce_ratio_cap) * ce_norm
+                for key in task_keys_for_backward:
+                    if key == "ce":
+                        continue
+                    soft_norm = math.sqrt(
+                        _OnlineReweightGroup._norm_sq_grads(task_grads_weighted[key])
+                    )
+                    if soft_norm > soft_norm_cap and soft_norm > 0.0:
+                        scale = soft_norm_cap / soft_norm
+                        task_grads_weighted[key] = [
+                            None if grad is None else grad * scale
+                            for grad in task_grads_weighted[key]
+                        ]
+
             def sum_grads(grads_dict: dict[str, list[Tensor | None]]) -> list[Tensor | None]:
                 out: list[Tensor | None] = []
                 for p_idx in range(len(params)):
@@ -1351,35 +1437,36 @@ class DistillationTrainer:
             if not bool(getattr(self, "use_agp", False)):
                 total_grad = sum_grads({k: task_grads_weighted[k] for k in task_keys_for_backward})
             else:
-                # --- AGP Stage 1: asymmetric anchor (ce) / follower (each capability distill) ---
                 g_sup = task_grads_weighted["ce"]
 
                 cap_keys_order = ["p:first_att_Atv", "r:intermediate", "d:penult_att_Atv"]
                 present_caps = [ck for ck in cap_keys_order if ck in task_grads_weighted]
 
-                merged: dict[str, list[Tensor | None]] = {}
+                projected_soft: dict[str, list[Tensor | None]] = {}
                 for ck in present_caps:
                     g_f = task_grads_weighted[ck]
-                    g_f_proj = _project_follower_against_anchor(g_f, g_sup)
-                    # anchor unchanged; merge
-                    merged[ck] = sum_grads({"sup": g_sup, "f": g_f_proj})
+                    projected_soft[ck] = _project_follower_against_anchor(g_f, g_sup)
 
-                if not merged:
+                if not projected_soft:
                     total_grad = g_sup
                 else:
-                    # --- AGP Stage 2: shuffled symmetric pairwise projections among merged capability grads ---
                     perm = list(present_caps)
                     random.shuffle(perm)
 
-                    tilde: dict[str, list[Tensor | None]] = {k: merged[k] for k in present_caps}
+                    tilde: dict[str, list[Tensor | None]] = {
+                        key: projected_soft[key] for key in present_caps
+                    }
 
                     for ci in perm:
                         for cj in perm:
                             if ci == cj:
                                 continue
-                            tilde[ci] = _project_follower_against_anchor(tilde[ci], merged[cj])
+                            tilde[ci] = _project_follower_against_anchor(
+                                tilde[ci],
+                                projected_soft[cj],
+                            )
 
-                    total_grad = sum_grads(tilde)
+                    total_grad = sum_grads({"ce": g_sup, **tilde})
 
             for p_idx, p in enumerate(params):
                 g_prev = prev_accum_grads[p_idx]
@@ -1462,32 +1549,11 @@ class DistillationTrainer:
         except RuntimeError as e:
             msg = str(e).lower()
             if "out of memory" in msg or "cuda out of memory" in msg:
-                try:
-                    self.optimizer.zero_grad()
-                except Exception:
-                    pass
-                try:
-                    for p in self._get_trainable_params(self.student_manager.model):
-                        p.grad = None
-                except Exception:
-                    pass
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-
-                return {
-                    "dataset_index": int(dataset_index),
-                    "ground_truth_loss": 0.0,
-                    "loss": 0.0,
-                    "loss_static": 0.0,
-                    "hard_loss": 0.0,
-                    "hard_loss_static": 0.0,
-                    "soft_loss": 0.0,
-                    "soft_loss_static": 0.0,
-                    "per_teacher": [],
-                    "dyn_weights": {},
-                    "step": int(self.student_manager.train_steps),
-                    "optim_step": int(self.optimizer_step),
-                }
+                raise RuntimeError(
+                    "CUDA out of memory during distillation; the sample was not skipped"
+                ) from e
             raise
 
     def distill(
@@ -1538,12 +1604,17 @@ class DistillationTrainer:
         for idx, (content, dataset_index) in enumerate(pbar):
             accum_counter += 1
             do_step = (accum_counter % self.grad_accum_steps == 0) or (idx == len(dataloader) - 1)
+            window_size = _accumulation_window_size(
+                idx,
+                len(dataloader),
+                self.grad_accum_steps,
+            )
 
             record = self.train_step(
                 content,
                 dataset_index=int(dataset_index),
                 step_optimizer=do_step,
-                loss_scale=1.0 / float(self.grad_accum_steps),
+                loss_scale=1.0 / float(window_size),
             )
 
             pbar.set_postfix({"loss": f"{record['loss']:.3f}"})
@@ -1650,20 +1721,17 @@ class DistillationTrainer:
         st["avg"] = float(st["sec_sum"]) / float(st["done"]) if st["done"] > 0 else 0.0
         self._eta_exp_stats[exp_uid] = st
 
-        try:
-            ckpt_dir: str | None = None
-            if progress_info is not None and isinstance(progress_info.get("checkpoint_dir", None), str):
-                ckpt_dir = str(progress_info["checkpoint_dir"])
+        ckpt_dir: str | None = None
+        if progress_info is not None and isinstance(progress_info.get("checkpoint_dir", None), str):
+            ckpt_dir = str(progress_info["checkpoint_dir"])
 
-            if progress_info is not None:
-                epoch_num = int(progress_info.get("done_epochs", 0)) + 1
-            else:
-                epoch_num = int(getattr(self, "_eta_global_epoch_done", 0))
+        if progress_info is not None:
+            epoch_num = int(progress_info.get("done_epochs", 0)) + 1
+        else:
+            epoch_num = int(getattr(self, "_eta_global_epoch_done", 0))
 
-            remark = f"{exp_uid}_epoch{epoch_num:04d}_{epoch_num % 100:02d}"
-            self.save_checkpoint(checkpoint_dir=ckpt_dir, remark=remark)
-        except Exception:
-            pass
+        remark = f"{exp_uid}_epoch{epoch_num:04d}_{epoch_num % 100:02d}"
+        self.save_checkpoint(checkpoint_dir=ckpt_dir, remark=remark)
 
         logger.info(f"Epoch finished in {str(timedelta(seconds=int(epoch_sec)))}")
 
@@ -1816,4 +1884,3 @@ class DistillationTrainer:
             pass
 
         logger.info(f"Checkpoint saved: {ckpt_dir}")
-

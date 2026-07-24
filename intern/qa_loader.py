@@ -4,10 +4,10 @@ import math
 import random
 from typing import Any, Callable, Iterator, Sequence, TypedDict, overload
 
-from .markers import user, assistant, assistant_start
+from .markers import user, assistant_end, assistant_start
 from .model import ContentBlocks, MaskedContentBlocks
 
-ResolvedItem = tuple[ContentBlocks, int]
+ResolvedItem = tuple[ContentBlocks | MaskedContentBlocks, int]
 
 class QAItem(TypedDict, total=False):
     question: str
@@ -20,7 +20,7 @@ class QAItem(TypedDict, total=False):
 
 
 class QADialogLoader(Sequence[ResolvedItem]):
-    resolver: Callable[[str], ContentBlocks]
+    resolver: Callable[[str | MaskedContentBlocks], ContentBlocks | MaskedContentBlocks]
     question_type_to_model: dict[str, int]
     is_open_ending: bool = False
     
@@ -30,7 +30,7 @@ class QADialogLoader(Sequence[ResolvedItem]):
     def __init__(
         self, 
         data: Sequence[QAItem], 
-        resolver: Callable[[str], ContentBlocks],
+        resolver: Callable[[str | MaskedContentBlocks], ContentBlocks | MaskedContentBlocks],
         question_type_to_model: dict[str, int],
         is_open_ending: bool = False,
         indices: Sequence[int] | None = None
@@ -90,20 +90,22 @@ class QADialogLoader(Sequence[ResolvedItem]):
             q_part = user(question) + assistant_start
             q_resolved = list(self.resolver(q_part))
             resolved = MaskedContentBlocks(content_blocks=q_resolved, loss_mask=[False] * len(q_resolved))
-            model_index = self.question_type_to_model.get(item["question_type"], 0)
-            return resolved, model_index
+        else:
+            masked = MaskedContentBlocks(
+                content_blocks=[
+                    user(question),
+                    assistant_start,
+                    answer,
+                    assistant_end + "\n",
+                ],
+                loss_mask=[False, False, True, False],
+            )
+            resolved = self.resolver(masked)
 
-        q_part = user(question)
-        a_part = assistant(answer)
-
-        q_resolved = list(self.resolver(q_part))
-        a_resolved = list(self.resolver(a_part))
-
-        resolved_blocks = q_resolved + a_resolved
-        loss_mask = ([False] * len(q_resolved)) + ([True] * len(a_resolved))
-
-        resolved = MaskedContentBlocks(content_blocks=resolved_blocks, loss_mask=loss_mask)
-        model_index = self.question_type_to_model.get(item["question_type"], 0)
+        question_type = str(item.get("question_type", "")).strip().lower()
+        if question_type not in self.question_type_to_model:
+            raise ValueError(f"unsupported question_type={question_type!r}")
+        model_index = self.question_type_to_model[question_type]
         return resolved, model_index
 
     @staticmethod
@@ -116,6 +118,8 @@ class QADialogLoader(Sequence[ResolvedItem]):
         msgs = item.get("messages", [])
         q_text = ""
         a_text = ""
+        user_count = 0
+        assistant_count = 0
         if isinstance(msgs, list):
             for m in msgs:
                 if not isinstance(m, dict):
@@ -125,11 +129,22 @@ class QADialogLoader(Sequence[ResolvedItem]):
                 if not isinstance(content, str):
                     content = str(content)
 
-                if role == "user" and not q_text:
-                    q_text = content
-                elif role == "assistant" and not a_text:
-                    a_text = content
+                if role == "user":
+                    user_count += 1
+                    if not q_text:
+                        q_text = content
+                elif role == "assistant":
+                    assistant_count += 1
+                    if not a_text:
+                        a_text = content
 
+        if not q_text or not a_text:
+            raise ValueError("each training record needs one non-empty user and assistant message")
+        if user_count != 1 or assistant_count != 1:
+            raise ValueError(
+                "multi-turn records are not supported by this prompt contract; "
+                f"found {user_count} user and {assistant_count} assistant messages"
+            )
         return q_text, a_text
 
     @staticmethod
@@ -147,6 +162,12 @@ class QADialogLoader(Sequence[ResolvedItem]):
             return question
 
         out = str(question)
+        placeholder_count = out.count("<image>")
+        if placeholder_count not in (0, len(img_paths)):
+            raise ValueError(
+                "image placeholder count must be zero or match image count; "
+                f"placeholders={placeholder_count}, images={len(img_paths)}"
+            )
 
         for p in img_paths:
             if "<image>" in out:

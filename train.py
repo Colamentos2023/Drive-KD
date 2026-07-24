@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import random
 from datetime import datetime
@@ -42,35 +43,7 @@ def _normalize_question_type(raw: Any) -> str | None:
     if raw is None:
         return None
     s = str(raw).strip().lower()
-    s = s.replace("-", "_").replace(" ", "_")
-
-    aliases: dict[str, str] = {
-        "perception": "perception",
-        "perceptual": "perception",
-        "perceive": "perception",
-        "per": "perception",
-        "p": "perception",
-        "reasoning": "reasoning",
-        "reason": "reasoning",
-        "logical_reasoning": "reasoning",
-        "infer": "reasoning",
-        "r": "reasoning",
-        "planning": "planning",
-        "plan": "planning",
-        "pl": "planning",
-        "d": "planning",
-        "decision": "planning",
-    }
-    if s in aliases:
-        return aliases[s]
-
-    if "percep" in s:
-        return "perception"
-    if "reason" in s:
-        return "reasoning"
-    if "plan" in s:
-        return "planning"
-    return None
+    return s if s in {"perception", "reasoning", "planning"} else None
 
 
 def _extract_raw_items(blob: Any) -> list[dict[str, Any]]:
@@ -144,7 +117,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--use-agp", action="store_true", default=True)
     parser.add_argument("--no-agp", dest="use_agp", action="store_false")
 
-    parser.add_argument("--use-dynamic-loss-weights", action="store_true", default=True)
+    parser.add_argument("--use-dynamic-loss-weights", action="store_true", default=False)
     parser.add_argument("--no-dynamic-loss-weights", dest="use_dynamic_loss_weights", action="store_false")
     parser.add_argument("--dynamic-weight-lr", type=float, default=3e-4)
     parser.add_argument("--reweight-alpha", type=float, default=0.0)
@@ -152,10 +125,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dynamic-weight-max", type=float, default=1e6)
     parser.add_argument("--min-dynamic-weight-ce", type=float, default=0.6)
 
-    parser.add_argument("--w-ce", type=float, default=1.0)
-    parser.add_argument("--w-perception", type=float, default=1.0, help="Weight for first-layer t2v loss.")
-    parser.add_argument("--w-reasoning", type=float, default=1.0, help="Weight for intermediate attention loss.")
-    parser.add_argument("--w-planning", type=float, default=1.0, help="Weight for penultimate t2v loss.")
+    parser.add_argument("--w-ce", type=float, required=True)
+    parser.add_argument("--w-perception", type=float, required=True, help="Weight for first-layer t2v loss.")
+    parser.add_argument("--w-reasoning", type=float, required=True, help="Weight for intermediate attention loss.")
+    parser.add_argument("--w-planning", type=float, required=True, help="Weight for penultimate t2v loss.")
+    parser.add_argument("--soft-grad-ce-ratio-cap", type=float, default=0.25)
+    parser.add_argument("--no-soft-grad-cap", dest="soft_grad_ce_ratio_cap", action="store_const", const=None)
 
     parser.add_argument(
         "--mix-perception",
@@ -203,7 +178,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-lr-scheduler", dest="use_lr_scheduler", action="store_false")
     parser.add_argument("--lr-scheduler-type", type=str, default="cosine", choices=["cosine", "linear"])
     parser.add_argument("--total-optim-steps", type=int, default=0)
-    parser.add_argument("--warmup-optim-steps", type=int, default=0)
+    parser.add_argument("--warmup-optim-steps", type=int, default=None)
     parser.add_argument("--lr-min-ratio", type=float, default=0.01)
     return parser
 
@@ -302,6 +277,17 @@ def main() -> None:
         "reasoning": float(args.w_reasoning),
         "planning": float(args.w_planning),
     }
+    total_optim_steps = int(args.total_optim_steps)
+    if total_optim_steps <= 0:
+        total_optim_steps = (
+            math.ceil(len(dataset_items) / int(args.grad_accum_steps))
+            * int(args.epochs)
+        )
+    warmup_optim_steps = (
+        int(args.warmup_optim_steps)
+        if args.warmup_optim_steps is not None
+        else int(round(0.03 * total_optim_steps))
+    )
 
     trainer = DistillationTrainer(
         teacher_models=teacher_models,
@@ -318,6 +304,11 @@ def main() -> None:
         grad_accum_steps=int(args.grad_accum_steps),
         use_dynamic_loss_weights=bool(args.use_dynamic_loss_weights),
         use_agp=bool(args.use_agp),
+        soft_grad_ce_ratio_cap=(
+            float(args.soft_grad_ce_ratio_cap)
+            if args.use_agp and args.soft_grad_ce_ratio_cap is not None
+            else None
+        ),
         dynamic_weight_lr=float(args.dynamic_weight_lr),
         reweight_alpha=float(args.reweight_alpha),
         dynamic_weight_min=float(args.dynamic_weight_min),
@@ -327,8 +318,8 @@ def main() -> None:
         intermediate_layer_end=int(args.intermediate_layer_end),
         use_lr_scheduler=bool(args.use_lr_scheduler),
         lr_scheduler_type=str(args.lr_scheduler_type),
-        total_optim_steps=int(args.total_optim_steps),
-        warmup_optim_steps=int(args.warmup_optim_steps),
+        total_optim_steps=total_optim_steps,
+        warmup_optim_steps=warmup_optim_steps,
         lr_min_ratio=float(args.lr_min_ratio),
         torch_dtype=args.torch_dtype,
     )
@@ -340,7 +331,7 @@ def main() -> None:
     }
     loader = QADialogLoader(
         data=dataset_items,
-        resolver=trainer.resolve_content_text,
+        resolver=trainer.resolve_content,
         question_type_to_model=question_type_to_model,
         is_open_ending=False,
     )
@@ -407,4 +398,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
