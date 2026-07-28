@@ -101,7 +101,7 @@ We decompose driving into a sequential triad—**perception → reasoning → pl
 
 </div>
 
-### Table 2: Distillation scaling across model sizes (InternVL3)
+### Table 3: Distillation scaling across model sizes (InternVL3)
 
 <div align="center">
 
@@ -116,7 +116,7 @@ We decompose driving into a sequential triad—**perception → reasoning → pl
 
 </div>
 
-### Table 3: Distillation signals & attention variants (InternVL3-1B)
+### Table 4: Ablations on distillation signals & gradient handling (InternVL3-1B)
 
 > “--” indicates not applicable (the model is trained/evaluated on a single capability split only).
 
