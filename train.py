@@ -129,7 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--w-perception", type=float, required=True, help="Weight for first-layer t2v loss.")
     parser.add_argument("--w-reasoning", type=float, required=True, help="Weight for intermediate attention loss.")
     parser.add_argument("--w-planning", type=float, required=True, help="Weight for penultimate t2v loss.")
-    parser.add_argument("--soft-grad-ce-ratio-cap", type=float, default=0.25)
+    parser.add_argument("--soft-grad-ce-ratio-cap", type=float, default=None)
     parser.add_argument("--no-soft-grad-cap", dest="soft_grad_ce_ratio_cap", action="store_const", const=None)
 
     parser.add_argument(

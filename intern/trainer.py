@@ -648,6 +648,57 @@ class _OnlineReweightGroup:
         return {n: float(w_new[n].detach().item()) for n in avail}
 
 
+GradList: TypeAlias = list[Tensor | None]
+
+
+def _add_grads(left: GradList, right: GradList) -> GradList:
+    return [b if a is None else a if b is None else a + b
+            for a, b in zip(left, right)]
+
+
+def _project(follower: GradList, anchor: GradList) -> GradList:
+    dot = _OnlineReweightGroup._dot_grads(follower, anchor)
+    if dot >= 0:
+        return follower
+    coeff = dot / (_OnlineReweightGroup._norm_sq_grads(anchor) + 1e-20)
+    return _add_grads(follower, [None if a is None else -coeff * a for a in anchor])
+
+
+class _AGPWindow:
+
+    def __init__(self) -> None:
+        self.pending: dict[int, tuple[GradList, GradList]] = {}
+
+    def add(self, capability: int, weighted: dict[str, GradList]) -> None:
+        hard = weighted["ce"]
+        soft: GradList = [None] * len(hard)
+        for key, grad in weighted.items():
+            if key != "ce":
+                soft = _add_grads(soft, grad)
+        if capability in self.pending:
+            prev_hard, prev_soft = self.pending[capability]
+            hard = _add_grads(prev_hard, hard)
+            soft = _add_grads(prev_soft, soft)
+        self.pending[capability] = hard, soft
+
+    def finish(self) -> GradList:
+        order = sorted(self.pending)
+        merged = {}
+        for key in order:
+            hard, soft = self.pending.pop(key)
+            merged[key] = _add_grads(hard, _project(soft, hard))
+
+        random.shuffle(order)
+        total: GradList = [None] * len(merged[order[0]])
+        for key in order:
+            grad = merged[key]
+            for other in order:
+                if key != other:
+                    grad = _project(grad, merged[other])
+            total = _add_grads(total, grad)
+        return total
+
+
 class DistillationTrainer:
     teacher_managers: list[ModelManager]
     teachers: list[DistillationTeacher]
@@ -709,6 +760,7 @@ class DistillationTrainer:
         if len(teacher_models) <= 0:
             raise ValueError("teacher_models is empty.")
 
+        self._agp_window = _AGPWindow()
         self.grad_accum_steps = int(grad_accum_steps)
         if self.grad_accum_steps <= 0:
             raise ValueError("grad_accum_steps must be positive")
@@ -997,7 +1049,7 @@ class DistillationTrainer:
             content_split = re.split(image_pattern, content)
 
         for i in range(len(image_path_list)):
-            resolved_content.append(content_split[i])
+            resolved_content.append(content_split[2 * i])
             resolved_content.append(img_start)
             resolved_content.append(cast(ImageTensor, self.image_loader.load_image_tensor(image_path_list[i])))
             resolved_content.append(img_end)
@@ -1307,7 +1359,8 @@ class DistillationTrainer:
                 )
 
             params = self._get_trainable_params(self.student_manager.model)
-            prev_accum_grads = self._copy_grads(params)
+            if not self.use_agp:
+                prev_accum_grads = self._copy_grads(params)
 
             base_grads: dict[str, list[Tensor | None]] = {}
             base_norms: dict[str, Tensor] = {}
@@ -1393,92 +1446,19 @@ class DistillationTrainer:
                             for grad in task_grads_weighted[key]
                         ]
 
-            def sum_grads(grads_dict: dict[str, list[Tensor | None]]) -> list[Tensor | None]:
-                out: list[Tensor | None] = []
-                for p_idx in range(len(params)):
-                    acc: Tensor | None = None
-                    for gg in grads_dict.values():
-                        gk = gg[p_idx]
-                        if gk is None:
-                            continue
-                        acc = gk if acc is None else (acc + gk)
-                    out.append(acc)
-                return out
-
-            def _dot_list_grads(ga: list[Tensor | None], gb: list[Tensor | None]) -> float:
-                return _OnlineReweightGroup._dot_grads(ga, gb)
-
-            def _norm_sq_list_grads(g: list[Tensor | None]) -> float:
-                return _OnlineReweightGroup._norm_sq_grads(g)
-
-            def _project_follower_against_anchor(
-                follower: list[Tensor | None],
-                anchor: list[Tensor | None],
-            ) -> list[Tensor | None]:
-                dot = _dot_list_grads(follower, anchor)
-                if dot >= 0.0:
-                    return follower
-                denom = max(_norm_sq_list_grads(anchor), 1e-20)
-                coef = float(dot / denom)
-                out: list[Tensor | None] = []
-                for gf, ga in zip(follower, anchor):
-                    if gf is None:
-                        out.append(None)
-                        continue
-                    if ga is None:
-                        out.append(gf)
-                        continue
-                    aa = ga
-                    if aa.device != gf.device:
-                        aa = aa.to(gf.device)
-                    out.append(gf - coef * aa)
-                return out
-
-            if not bool(getattr(self, "use_agp", False)):
-                total_grad = sum_grads({k: task_grads_weighted[k] for k in task_keys_for_backward})
+            if self.use_agp:
+                self._agp_window.add(dataset_index, task_grads_weighted)
+                self._set_grads_none(params)
+                if step_optimizer:
+                    total_grad = self._agp_window.finish()
+                    for p, grad in zip(params, total_grad):
+                        p.grad = grad
             else:
-                g_sup = task_grads_weighted["ce"]
-
-                cap_keys_order = ["p:first_att_Atv", "r:intermediate", "d:penult_att_Atv"]
-                present_caps = [ck for ck in cap_keys_order if ck in task_grads_weighted]
-
-                projected_soft: dict[str, list[Tensor | None]] = {}
-                for ck in present_caps:
-                    g_f = task_grads_weighted[ck]
-                    projected_soft[ck] = _project_follower_against_anchor(g_f, g_sup)
-
-                if not projected_soft:
-                    total_grad = g_sup
-                else:
-                    perm = list(present_caps)
-                    random.shuffle(perm)
-
-                    tilde: dict[str, list[Tensor | None]] = {
-                        key: projected_soft[key] for key in present_caps
-                    }
-
-                    for ci in perm:
-                        for cj in perm:
-                            if ci == cj:
-                                continue
-                            tilde[ci] = _project_follower_against_anchor(
-                                tilde[ci],
-                                projected_soft[cj],
-                            )
-
-                    total_grad = sum_grads({"ce": g_sup, **tilde})
-
-            for p_idx, p in enumerate(params):
-                g_prev = prev_accum_grads[p_idx]
-                g_new = total_grad[p_idx]
-                if g_prev is None and g_new is None:
-                    p.grad = None
-                elif g_prev is None:
-                    p.grad = g_new
-                elif g_new is None:
-                    p.grad = g_prev
-                else:
-                    p.grad = g_prev + g_new
+                total_grad = prev_accum_grads
+                for key in task_keys_for_backward:
+                    total_grad = _add_grads(total_grad, task_grads_weighted[key])
+                for p, grad in zip(params, total_grad):
+                    p.grad = grad
 
             self.student_manager.train_steps += 1
 
@@ -1547,6 +1527,7 @@ class DistillationTrainer:
             return record
 
         except RuntimeError as e:
+            self._agp_window.pending.clear()
             msg = str(e).lower()
             if "out of memory" in msg or "cuda out of memory" in msg:
                 if torch.cuda.is_available():
@@ -1580,6 +1561,7 @@ class DistillationTrainer:
 
         self.student_manager.train()
         self.optimizer.zero_grad()
+        self._agp_window.pending.clear()
         accum_counter = 0
 
         epoch_start_time = datetime.now()

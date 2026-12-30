@@ -23,7 +23,7 @@
       },
       {
         "role": "assistant",
-        "content": "- <c1,CAM_FRONT_LEFT,0.0955,0.7989>, black SUV, relative to ego: front-left\n- <c2,CAM_BACK_LEFT,0.6786,0.6916>, black sedan, relative to ego: rear-left\n- <c3,CAM_FRONT_RIGHT,0.7392,0.7481>, red circular sign with white bar and \"NO ENTRY\" text, relative to ego: right-front\n- <c4,CAM_FRONT,0.8441,0.8333>, white car, relative to ego: front-left\n- <c5,CAM_FRONT,0.8441,0.8333>, white bus, relative to ego: front-right\nIDs: <c1,CAM_FRONT_LEFT,0.0955,0.7989><c2,CAM_BACK_LEFT,0.6786,0.6916><c3,CAM_FRONT_RIGHT,0.7392,0.7481><c4,CAM_FRONT,0.8441,0.83"
+        "content": "- <c1,CAM_FRONT_LEFT,0.0955,0.7989>, black SUV, relative to ego: front-left\n- <c2,CAM_BACK_LEFT,0.6786,0.6916>, black sedan, relative to ego: rear-left\n- <c3,CAM_FRONT_RIGHT,0.7392,0.7481>, red circular sign with white bar and \"NO ENTRY\" text, relative to ego: right-front\n- <c4,CAM_FRONT,0.3441,0.8333>, white car, relative to ego: front-left\n- <c5,CAM_FRONT,0.8441,0.8333>, white bus, relative to ego: front-right\nIDs: <c1,CAM_FRONT_LEFT,0.0955,0.7989><c2,CAM_BACK_LEFT,0.6786,0.6916><c3,CAM_FRONT_RIGHT,0.7392,0.7481><c4,CAM_FRONT,0.3441,0.8333><c5,CAM_FRONT,0.8441,0.8333>"
       }
     ],
     "images": [
@@ -44,7 +44,7 @@
       },
       {
         "role": "assistant",
-        "content": "First: <c1,CAM_FRONT,4.32,0.85>, gray pickup truck; State: stationary; Ego: decelerate gradually until it comes to a stop  \nSecond: <c2,CAM_FRONT,7.96,0.91>, pedestrian in yellow jacket; State: going ahead; Ego: slow down and go ahead  \nThird: <c3,CAM_FRONT,1.62,0.75>, black SUV; State: stationary; Ego: decelerate gradually until it comes to a stop"
+        "content": "First: <c1,CAM_FRONT,0.432,0.85>, gray pickup truck; State: stationary; Ego: decelerate gradually until it comes to a stop  \nSecond: <c2,CAM_FRONT,0.796,0.91>, pedestrian in yellow jacket; State: going ahead; Ego: slow down and go ahead  \nThird: <c3,CAM_FRONT,0.162,0.75>, black SUV; State: stationary; Ego: decelerate gradually until it comes to a stop"
       }
     ],
     "images": [

@@ -134,7 +134,7 @@ We decompose driving into a sequential triad—**perception → reasoning → pl
 | CE + Full Attn (1) | 42.46 | -- | -- |
 | CE + A<sub>t-v</sub> (mid) | -- | 30.42 | -- |
 | CE + Full Attn (penultimate) | -- | -- | 51.47 |
-| CE + A<sub>t-v</sub> (mid 2→penultimate−1) | -- | 31.43 | -- |
+| CE + Full Attn (mid 2→penultimate−1) | -- | 31.43 | -- |
 | CE + A<sub>t-v</sub> (1), cosine | 41.85 | -- | -- |
 | CE + Full Attn (mid), cosine | -- | 32.87 | -- |
 | CE + A<sub>t-v</sub> (penultimate), cosine | -- | -- | 51.76 |

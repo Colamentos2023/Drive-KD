@@ -134,7 +134,7 @@ Drive-KD 是一个面向**自动驾驶视觉语言模型（VLM）**的**多教�
 | CE + Full Attn（第 1 层） | 42.46 | -- | -- |
 | CE + A<sub>t-v</sub>（中间层） | -- | 30.42 | -- |
 | CE + Full Attn（倒数第二层） | -- | -- | 51.47 |
-| CE + A<sub>t-v</sub>（中间层 2→倒数第二层−1） | -- | 31.43 | -- |
+| CE + Full Attn（中间层 2→倒数第二层−1） | -- | 31.43 | -- |
 | CE + A<sub>t-v</sub>（第 1 层，cosine） | 41.85 | -- | -- |
 | CE + Full Attn（中间层，cosine） | -- | 32.87 | -- |
 | CE + A<sub>t-v</sub>（倒数第二层，cosine） | -- | -- | 51.76 |
